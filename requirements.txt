@@ -1,0 +1,12 @@
+Flask==3.0.3
+Flask-Login==0.6.3
+Flask-SQLAlchemy==3.1.1
+SQLAlchemy==2.0.32
+psycopg[binary]>=3.2,<4
+gunicorn==22.0.0
+razorpay==1.4.2
+requests==2.32.3
+alembic==1.13.2
+google-cloud-tasks==2.16.4
+google-auth==2.33.0
+bleach==6.1.0

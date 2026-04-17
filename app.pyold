@@ -1,0 +1,1956 @@
+# file: app.py
+"""
+Reiki Marketplace (India) — Razorpay Payments + RazorpayX Auto Payouts
+====================================================================
+
+What you asked:
+- 1 DARK theme + 3 LIGHT colorful themes.
+- Theme switcher in header (persists in session + DB for logged-in users).
+- High contrast + font size controls.
+- Calendar picker for scheduling (datetime-local).
+
+Themes included:
+- midnight (dark)
+- daylight (light blue/pink/green glows)
+- mint (light mint/teal)
+- rose (light rose/purple)
+
+URLs:
+- /?theme=midnight|daylight|mint|rose
+- /?hc=1|0
+- /?fs=sm|md|lg
+
+Install:
+  py -m pip install flask flask-login flask-sqlalchemy razorpay requests
+
+Run:
+  python app.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional, Dict, Any, Tuple, List
+
+import razorpay
+import requests
+from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
+from flask_login import LoginManager, UserMixin, current_user, login_required, login_user, logout_user
+from flask_sqlalchemy import SQLAlchemy
+from jinja2 import DictLoader
+from werkzeug.security import generate_password_hash, check_password_hash
+
+
+# ---------------------------
+# Helpers
+# ---------------------------
+
+def env(key: str, default: str | None = None) -> str:
+    v = os.getenv(key, default)
+    if v is None:
+        raise RuntimeError(f"Missing env var: {key}")
+    return v
+
+
+def now_utc() -> datetime:
+    return datetime.utcnow()
+
+
+def money(d: Decimal) -> Decimal:
+    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def inr_to_paise(d: Decimal) -> int:
+    return int(money(d) * 100)
+
+
+def paise_to_inr(p: int) -> Decimal:
+    return money(Decimal(p) / Decimal(100))
+
+
+def default_avatar(email: str) -> str:
+    safe = (email or "reiki").replace("@", "_").replace(".", "_")
+    return f"https://api.dicebear.com/9.x/thumbs/svg?seed={safe}"
+
+
+DEFAULT_COVER = "https://images.unsplash.com/photo-1506126613408-eca07ce68773?auto=format&fit=crop&w=1800&q=80"
+
+APP_GALLERY: List[Dict[str, str]] = [
+    {
+        "url": "https://images.unsplash.com/photo-1519834785169-98be25ec3f84?auto=format&fit=crop&w=1600&q=80",
+        "alt": "Soft candles and calming light",
+    },
+    {
+        "url": "https://images.unsplash.com/photo-1528715471579-d1bcf0ba5e83?auto=format&fit=crop&w=1600&q=80",
+        "alt": "Hands in a healing pose",
+    },
+    {
+        "url": "https://images.unsplash.com/photo-1506126613408-eca07ce68773?auto=format&fit=crop&w=1600&q=80",
+        "alt": "Meditation and calm atmosphere",
+    },
+    {
+        "url": "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=1600&q=80",
+        "alt": "Nature sunrise for grounding",
+    },
+]
+
+# ---------------------------
+# Themes (1 dark + 3 light)
+# ---------------------------
+
+DEFAULT_THEME_ID = "daylight"
+
+THEMES: Dict[str, Dict[str, str]] = {
+    # DARK (only one)
+    "midnight": {
+        "name": "Midnight (Dark)",
+        "bg0": "#05060a",
+        "bg1": "#0a0c12",
+        "text": "#e5e7eb",
+        "muted": "rgba(229,231,235,.72)",
+        "muted2": "rgba(229,231,235,.58)",
+        "card": "rgba(255,255,255,.05)",
+        "card2": "rgba(255,255,255,.08)",
+        "border": "rgba(255,255,255,.12)",
+        "shadow": "0 16px 60px rgba(0,0,0,.60)",
+        "r": "18px",
+        "glow1": "rgba(99,102,241,.18)",
+        "glow2": "rgba(34,211,238,.12)",
+        "glow3": "rgba(244,114,182,.10)",
+        "primary": "linear-gradient(135deg, rgba(99,102,241,.55), rgba(34,211,238,.30), rgba(244,114,182,.25))",
+        "primary_border": "rgba(255,255,255,.18)",
+        "dot": "#a78bfa",
+        "header_bg": "rgba(5,6,10,.72)",
+        "input_bg": "rgba(255,255,255,.06)",
+        "input_border": "rgba(255,255,255,.16)",
+    },
+
+    # LIGHT 1
+    "daylight": {
+        "name": "Daylight (Light)",
+        "bg0": "#f8fafc",
+        "bg1": "#ffffff",
+        "text": "#0f172a",
+        "muted": "rgba(15,23,42,.70)",
+        "muted2": "rgba(15,23,42,.55)",
+        "card": "rgba(15,23,42,.04)",
+        "card2": "rgba(15,23,42,.06)",
+        "border": "rgba(15,23,42,.10)",
+        "shadow": "0 14px 50px rgba(2,6,23,.10)",
+        "r": "18px",
+        "glow1": "rgba(59,130,246,.20)",
+        "glow2": "rgba(236,72,153,.16)",
+        "glow3": "rgba(34,197,94,.12)",
+        "primary": "linear-gradient(135deg, rgba(59,130,246,.75), rgba(236,72,153,.45), rgba(34,197,94,.30))",
+        "primary_border": "rgba(15,23,42,.16)",
+        "dot": "#2563eb",
+        "header_bg": "rgba(255,255,255,.75)",
+        "input_bg": "rgba(255,255,255,.85)",
+        "input_border": "rgba(15,23,42,.12)",
+    },
+
+    # LIGHT 2
+    "mint": {
+        "name": "Mint (Light)",
+        "bg0": "#f0fdfa",
+        "bg1": "#ffffff",
+        "text": "#06251d",
+        "muted": "rgba(6,37,29,.70)",
+        "muted2": "rgba(6,37,29,.55)",
+        "card": "rgba(6,37,29,.04)",
+        "card2": "rgba(6,37,29,.06)",
+        "border": "rgba(6,37,29,.12)",
+        "shadow": "0 14px 50px rgba(2,6,23,.10)",
+        "r": "18px",
+        "glow1": "rgba(20,184,166,.22)",
+        "glow2": "rgba(56,189,248,.16)",
+        "glow3": "rgba(34,197,94,.14)",
+        "primary": "linear-gradient(135deg, rgba(20,184,166,.75), rgba(56,189,248,.45), rgba(34,197,94,.28))",
+        "primary_border": "rgba(6,37,29,.16)",
+        "dot": "#0f766e",
+        "header_bg": "rgba(255,255,255,.78)",
+        "input_bg": "rgba(255,255,255,.85)",
+        "input_border": "rgba(6,37,29,.14)",
+    },
+
+    # LIGHT 3
+    "rose": {
+        "name": "Rose (Light)",
+        "bg0": "#fff1f2",
+        "bg1": "#ffffff",
+        "text": "#2b0a16",
+        "muted": "rgba(43,10,22,.70)",
+        "muted2": "rgba(43,10,22,.55)",
+        "card": "rgba(43,10,22,.04)",
+        "card2": "rgba(43,10,22,.06)",
+        "border": "rgba(43,10,22,.12)",
+        "shadow": "0 14px 50px rgba(2,6,23,.10)",
+        "r": "18px",
+        "glow1": "rgba(244,63,94,.18)",
+        "glow2": "rgba(168,85,247,.14)",
+        "glow3": "rgba(59,130,246,.12)",
+        "primary": "linear-gradient(135deg, rgba(244,63,94,.70), rgba(168,85,247,.42), rgba(59,130,246,.28))",
+        "primary_border": "rgba(43,10,22,.16)",
+        "dot": "#e11d48",
+        "header_bg": "rgba(255,255,255,.78)",
+        "input_bg": "rgba(255,255,255,.85)",
+        "input_border": "rgba(43,10,22,.14)",
+    },
+}
+
+
+# ---------------------------
+# App + DB
+# ---------------------------
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.getenv("APP_SECRET_KEY", "dev-change-me"),
+    SQLALCHEMY_DATABASE_URI=os.getenv("DATABASE_URL", "sqlite:///reiki_marketplace.db"),
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    BASE_URL=os.getenv("BASE_URL", "http://127.0.0.1:5000"),
+    COMMISSION_PCT=float(os.getenv("COMMISSION_PCT", "0.20")),
+    CURRENCY="INR",
+)
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+
+# ---------------------------
+# CSRF
+# ---------------------------
+
+def csrf_token() -> str:
+    t = session.get("_csrf")
+    if not t:
+        t = secrets.token_urlsafe(32)
+        session["_csrf"] = t
+    return t
+
+
+@app.before_request
+def csrf_protect() -> None:
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        sent = request.form.get("_csrf") or request.headers.get("X-CSRF-Token")
+        if not sent or sent != session.get("_csrf"):
+            abort(400, description="Bad CSRF token")
+
+
+# ---------------------------
+# UI prefs
+# ---------------------------
+
+def _safe_commit() -> None:
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
+
+def get_ui_prefs() -> tuple[str, bool, str]:
+    """
+    Always applies query params immediately:
+      ?theme=...
+      ?hc=1|0
+      ?fs=sm|md|lg
+    """
+    # theme
+    q_theme = (request.args.get("theme") or "").strip().lower()
+    if q_theme and q_theme in THEMES:
+        session["theme"] = q_theme
+        if current_user.is_authenticated and hasattr(current_user, "theme_id"):
+            current_user.theme_id = q_theme
+            _safe_commit()
+
+    # high contrast
+    q_hc = (request.args.get("hc") or "").strip().lower()
+    if q_hc in ("1", "true", "yes", "on"):
+        session["high_contrast"] = True
+        if current_user.is_authenticated and hasattr(current_user, "high_contrast"):
+            current_user.high_contrast = True
+            _safe_commit()
+    elif q_hc in ("0", "false", "no", "off"):
+        session["high_contrast"] = False
+        if current_user.is_authenticated and hasattr(current_user, "high_contrast"):
+            current_user.high_contrast = False
+            _safe_commit()
+
+    # font size
+    q_fs = (request.args.get("fs") or "").strip().lower()
+    if q_fs in ("sm", "md", "lg"):
+        session["font_scale"] = q_fs
+        if current_user.is_authenticated and hasattr(current_user, "font_scale"):
+            current_user.font_scale = q_fs
+            _safe_commit()
+
+    # resolve final
+    if current_user.is_authenticated:
+        tid = getattr(current_user, "theme_id", None) or session.get("theme", DEFAULT_THEME_ID)
+        hc = bool(getattr(current_user, "high_contrast", session.get("high_contrast", False)))
+        fs = getattr(current_user, "font_scale", session.get("font_scale", "md")) or "md"
+    else:
+        tid = session.get("theme", DEFAULT_THEME_ID)
+        hc = bool(session.get("high_contrast", False))
+        fs = session.get("font_scale", "md") or "md"
+
+    tid = tid if tid in THEMES else DEFAULT_THEME_ID
+    fs = fs if fs in ("sm", "md", "lg") else "md"
+    return tid, hc, fs
+
+
+@app.context_processor
+def inject_globals() -> Dict[str, Any]:
+    theme_id, high_contrast, font_scale = get_ui_prefs()
+    theme = THEMES.get(theme_id, THEMES[DEFAULT_THEME_ID])
+    return {
+        "csrf": csrf_token(),
+        "gallery": APP_GALLERY,
+        "themes": THEMES,
+        "theme_id": theme_id,
+        "theme": theme,
+        "high_contrast": high_contrast,
+        "font_scale": font_scale,
+    }
+
+
+# ---------------------------
+# Razorpay clients
+# ---------------------------
+
+def rzp_client() -> razorpay.Client:
+    key_id = os.getenv("RZP_KEY_ID", "")
+    key_secret = os.getenv("RZP_KEY_SECRET", "")
+    if not key_id or not key_secret:
+        abort(500, description="Razorpay env vars not configured (RZP_KEY_ID / RZP_KEY_SECRET).")
+    return razorpay.Client(auth=(key_id, key_secret))
+
+
+def rzp_x_auth() -> Tuple[str, str]:
+    key_id = os.getenv("RZP_X_KEY_ID", "")
+    key_secret = os.getenv("RZP_X_KEY_SECRET", "")
+    if not key_id or not key_secret:
+        abort(500, description="RazorpayX env vars not configured (RZP_X_KEY_ID / RZP_X_KEY_SECRET).")
+    return key_id, key_secret
+
+
+def rzp_x_request(method: str, path: str, payload: Optional[dict] = None, headers: Optional[dict] = None) -> dict:
+    key_id, key_secret = rzp_x_auth()
+    url = f"https://api.razorpay.com{path}"
+    auth = (key_id, key_secret)
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    resp = requests.request(
+        method,
+        url,
+        auth=auth,
+        headers=h,
+        data=json.dumps(payload) if payload else None,
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"RazorpayX error {resp.status_code}: {resp.text}")
+    return resp.json()
+
+
+# ---------------------------
+# Models
+# ---------------------------
+
+class User(db.Model, UserMixin):
+    __tablename__ = "users"
+    id = db.Column(db.Integer, primary_key=True)
+    role = db.Column(db.String(20), nullable=False)  # client | master
+    name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(255), unique=True, index=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    is_admin = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(db.DateTime, default=now_utc, nullable=False)
+
+    # UI preferences
+    theme_id = db.Column(db.String(32), default=DEFAULT_THEME_ID, nullable=False)
+    high_contrast = db.Column(db.Boolean, default=False, nullable=False)
+    font_scale = db.Column(db.String(8), default="md", nullable=False)  # sm | md | lg
+
+    master_profile = db.relationship("MasterProfile", uselist=False, back_populates="user")
+
+    def set_password(self, password: str) -> None:
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password: str) -> bool:
+        return check_password_hash(self.password_hash, password)
+
+
+class MasterProfile(db.Model):
+    __tablename__ = "master_profiles"
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), primary_key=True)
+    bio = db.Column(db.Text, default="", nullable=False)
+    rate_per_session = db.Column(db.Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    timezone = db.Column(db.String(120), default="Asia/Kolkata", nullable=False)
+
+    avatar_url = db.Column(db.String(600), nullable=True)
+    cover_url = db.Column(db.String(600), nullable=True)
+
+    payout_method = db.Column(db.String(10), default="UPI", nullable=False)  # UPI | BANK
+    phone = db.Column(db.String(20), default="", nullable=False)
+
+    vpa = db.Column(db.String(120), nullable=True)
+
+    bank_account_name = db.Column(db.String(120), nullable=True)
+    bank_account_number = db.Column(db.String(34), nullable=True)
+    bank_ifsc = db.Column(db.String(16), nullable=True)
+
+    rzp_x_contact_id = db.Column(db.String(64), nullable=True)
+    rzp_x_fund_account_id = db.Column(db.String(64), nullable=True)
+
+    created_at = db.Column(db.DateTime, default=now_utc, nullable=False)
+
+    user = db.relationship("User", back_populates="master_profile")
+
+    def payout_ready(self) -> bool:
+        if not self.phone:
+            return False
+        if self.payout_method == "UPI":
+            return bool(self.vpa and self.rzp_x_contact_id and self.rzp_x_fund_account_id)
+        if self.payout_method == "BANK":
+            return bool(
+                self.bank_account_number
+                and self.bank_ifsc
+                and self.bank_account_name
+                and self.rzp_x_contact_id
+                and self.rzp_x_fund_account_id
+            )
+        return False
+
+    def ui_avatar(self) -> str:
+        return self.avatar_url or default_avatar(self.user.email if self.user else "reiki")
+
+    def ui_cover(self) -> str:
+        return self.cover_url or DEFAULT_COVER
+
+
+class SessionRequest(db.Model):
+    __tablename__ = "session_requests"
+    id = db.Column(db.Integer, primary_key=True)
+    client_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    master_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+
+    message = db.Column(db.Text, default="", nullable=False)
+    scheduled_for = db.Column(db.DateTime, nullable=True)
+    status = db.Column(db.String(20), default="pending", nullable=False)  # pending/accepted/completed/cancelled
+
+    rate_snapshot = db.Column(db.Numeric(10, 2), nullable=True)
+    commission_pct_snapshot = db.Column(db.Numeric(5, 4), nullable=True)
+
+    rzp_order_id = db.Column(db.String(64), nullable=True)
+    rzp_payment_id = db.Column(db.String(64), nullable=True)
+
+    paid_at = db.Column(db.DateTime, nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=now_utc, nullable=False)
+
+    rzp_x_payout_id = db.Column(db.String(64), nullable=True)
+    payout_status = db.Column(db.String(30), nullable=True)
+    payout_created_at = db.Column(db.DateTime, nullable=True)
+
+    client = db.relationship("User", foreign_keys=[client_id], lazy="joined")
+    master = db.relationship("User", foreign_keys=[master_id], lazy="joined")
+
+    def split(self) -> Optional[Dict[str, Decimal]]:
+        if self.rate_snapshot is None or self.commission_pct_snapshot is None:
+            return None
+        rate = Decimal(str(self.rate_snapshot))
+        pct = Decimal(str(self.commission_pct_snapshot))
+        commission = money(rate * pct)
+        payout = money(rate - commission)
+        return {"rate": money(rate), "commission": commission, "payout": payout}
+
+
+# ---------------------------
+# Login
+# ---------------------------
+
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+
+@login_manager.user_loader
+def load_user(user_id: str) -> Optional[User]:
+    return db.session.get(User, int(user_id))
+
+
+# ---------------------------
+# Dev migrations (SQLite)
+# ---------------------------
+
+def sqlite_add_column_if_missing(table: str, column: str, coltype: str, default_sql: str | None = None) -> None:
+    if not str(db.engine.url).startswith("sqlite"):
+        return
+    rows = db.session.execute(db.text(f"PRAGMA table_info({table})")).fetchall()
+    existing = {r[1] for r in rows}
+    if column in existing:
+        return
+    db.session.execute(db.text(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}"))
+    if default_sql:
+        db.session.execute(db.text(default_sql))
+    db.session.commit()
+
+
+def run_dev_migrations() -> None:
+    # users prefs
+    sqlite_add_column_if_missing("users", "theme_id", "VARCHAR(32)",
+                                 f"UPDATE users SET theme_id='{DEFAULT_THEME_ID}' WHERE theme_id IS NULL")
+    sqlite_add_column_if_missing("users", "high_contrast", "BOOLEAN",
+                                 "UPDATE users SET high_contrast=0 WHERE high_contrast IS NULL")
+    sqlite_add_column_if_missing("users", "font_scale", "VARCHAR(8)",
+                                 "UPDATE users SET font_scale='md' WHERE font_scale IS NULL")
+
+    # master_profiles
+    sqlite_add_column_if_missing("master_profiles", "avatar_url", "VARCHAR(600)")
+    sqlite_add_column_if_missing("master_profiles", "cover_url", "VARCHAR(600)")
+    sqlite_add_column_if_missing("master_profiles", "payout_method", "VARCHAR(10)",
+                                 "UPDATE master_profiles SET payout_method='UPI' WHERE payout_method IS NULL")
+    sqlite_add_column_if_missing("master_profiles", "phone", "VARCHAR(20)",
+                                 "UPDATE master_profiles SET phone='' WHERE phone IS NULL")
+    sqlite_add_column_if_missing("master_profiles", "vpa", "VARCHAR(120)")
+    sqlite_add_column_if_missing("master_profiles", "bank_account_name", "VARCHAR(120)")
+    sqlite_add_column_if_missing("master_profiles", "bank_account_number", "VARCHAR(34)")
+    sqlite_add_column_if_missing("master_profiles", "bank_ifsc", "VARCHAR(16)")
+    sqlite_add_column_if_missing("master_profiles", "rzp_x_contact_id", "VARCHAR(64)")
+    sqlite_add_column_if_missing("master_profiles", "rzp_x_fund_account_id", "VARCHAR(64)")
+
+    # session_requests
+    sqlite_add_column_if_missing("session_requests", "rate_snapshot", "NUMERIC(10,2)")
+    sqlite_add_column_if_missing("session_requests", "commission_pct_snapshot", "NUMERIC(5,4)")
+    sqlite_add_column_if_missing("session_requests", "rzp_order_id", "VARCHAR(64)")
+    sqlite_add_column_if_missing("session_requests", "rzp_payment_id", "VARCHAR(64)")
+    sqlite_add_column_if_missing("session_requests", "paid_at", "DATETIME")
+    sqlite_add_column_if_missing("session_requests", "completed_at", "DATETIME")
+    sqlite_add_column_if_missing("session_requests", "rzp_x_payout_id", "VARCHAR(64)")
+    sqlite_add_column_if_missing("session_requests", "payout_status", "VARCHAR(30)")
+    sqlite_add_column_if_missing("session_requests", "payout_created_at", "DATETIME")
+
+
+# ---------------------------
+# Templates
+# ---------------------------
+
+TEMPLATES: Dict[str, str] = {}
+
+TEMPLATES["base.html"] = r"""
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{{ title or "Reiki Marketplace" }}</title>
+  <style>
+    :root{
+      --bg0: {{ theme.bg0 }};
+      --bg1: {{ theme.bg1 }};
+      --card: {{ theme.card }};
+      --card2: {{ theme.card2 }};
+      --border: {{ theme.border }};
+      --text: {{ theme.text }};
+      --muted: {{ theme.muted }};
+      --muted2: {{ theme.muted2 }};
+      --shadow: {{ theme.shadow }};
+      --r: {{ theme.r }};
+      --glow1: {{ theme.glow1 }};
+      --glow2: {{ theme.glow2 }};
+      --glow3: {{ theme.glow3 }};
+      --primary: {{ theme.primary }};
+      --primary_border: {{ theme.primary_border }};
+      --dot: {{ theme.dot }};
+      --header_bg: {{ theme.header_bg }};
+      --input_bg: {{ theme.input_bg }};
+      --input_border: {{ theme.input_border }};
+      --fs: {{ "0.95" if font_scale=="sm" else ("1.08" if font_scale=="lg" else "1.00") }};
+    }
+
+    *{box-sizing:border-box}
+    body{
+      margin:0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+      background:
+        radial-gradient(1200px 700px at 20% -10%, var(--glow1), transparent 55%),
+        radial-gradient(900px 600px at 90% 15%, var(--glow2), transparent 55%),
+        radial-gradient(900px 700px at 60% 110%, var(--glow3), transparent 55%),
+        linear-gradient(180deg, var(--bg0), var(--bg1));
+      color: var(--text);
+      min-height:100vh;
+      font-size: calc(16px * var(--fs));
+    }
+
+    a{ color:inherit; text-decoration:none; }
+    a:hover{ opacity: .95; }
+
+    header{
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--header_bg);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav{
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 14px 16px;
+      display:flex;
+      gap: 14px;
+      align-items:center;
+      flex-wrap:wrap;
+    }
+
+    .brand{
+      display:flex;
+      gap:10px;
+      align-items:center;
+      font-weight: 800;
+      letter-spacing: .2px;
+    }
+
+    .logo{
+      width: 38px; height: 38px;
+      border-radius: 14px;
+      display:grid; place-items:center;
+      background: var(--primary);
+      border:1px solid var(--border);
+      box-shadow: var(--shadow);
+    }
+
+    .navlinks{ display:flex; gap: 10px; align-items:center; flex-wrap:wrap; }
+    .navlinks a{
+      padding: 8px 10px;
+      border-radius: 12px;
+      color: var(--muted);
+    }
+    .navlinks a:hover{ background: color-mix(in srgb, var(--card2) 65%, transparent); color: var(--text); }
+
+    .spacer{ flex:1; min-width: 20px; }
+
+    main{
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 18px 16px 70px;
+    }
+
+    .flash{
+      padding: 12px 14px;
+      border-radius: 14px;
+      border:1px solid var(--border);
+      background: color-mix(in srgb, var(--card2) 70%, transparent);
+      margin-bottom: 12px;
+    }
+
+    .card{
+      background: linear-gradient(180deg, var(--card2), var(--card));
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      box-shadow: var(--shadow);
+    }
+    .card.pad{ padding: 16px; }
+
+    .grid{
+      display:grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+
+    .row{
+      display:flex;
+      gap: 12px;
+      flex-wrap:wrap;
+      align-items:stretch;
+    }
+    .row > *{ flex:1; min-width: 240px; }
+
+    .muted{ color: var(--muted); }
+    .muted2{ color: var(--muted2); }
+    .small{ font-size: .92rem; }
+
+    .kicker{
+      display:inline-flex;
+      gap:8px;
+      align-items:center;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border:1px solid var(--border);
+      background: color-mix(in srgb, var(--card2) 60%, transparent);
+      color: var(--muted);
+      font-size: .82rem;
+    }
+    .kdot{ width: 8px; height: 8px; border-radius: 999px; background: var(--dot); }
+
+    .hr{ height:1px; background: color-mix(in srgb, var(--border) 65%, transparent); margin: 12px 0; }
+
+    .badge{
+      display:inline-flex;
+      align-items:center;
+      gap:8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border:1px solid var(--border);
+      background: color-mix(in srgb, var(--card2) 65%, transparent);
+      font-size: .82rem;
+      color: var(--muted);
+    }
+    .ok{ background: rgba(16,185,129,.12); border-color: rgba(16,185,129,.25); color: rgba(16,185,129,.90); }
+    .warn{ background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.24); color: rgba(245,158,11,.92); }
+    .danger{ background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.24); color: rgba(239,68,68,.92); }
+
+    input, textarea, select{
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 14px;
+      border: 1px solid var(--input_border);
+      background: var(--input_bg);
+      color: var(--text);
+      outline: none;
+    }
+    textarea{ min-height: 120px; resize: vertical; }
+    label{ display:block; font-size:.9rem; color: var(--muted); margin: 8px 0 6px; }
+
+    button{
+      padding: 11px 14px;
+      border-radius: 16px;
+      border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+      background: color-mix(in srgb, var(--card2) 65%, transparent);
+      color: var(--text);
+      cursor:pointer;
+      font-weight: 700;
+    }
+    button:hover{ filter: brightness(1.03); }
+
+    button.primary{
+      background: var(--primary);
+      border-color: var(--primary_border);
+    }
+
+    button.secondary{
+      background: color-mix(in srgb, var(--card2) 55%, transparent);
+    }
+
+    code{
+      background: color-mix(in srgb, var(--card2) 70%, transparent);
+      padding: 2px 8px;
+      border-radius: 10px;
+      border:1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    }
+
+    .hero{
+      position: relative;
+      overflow: hidden;
+      border-radius: 26px;
+      border: 1px solid var(--border);
+      background:
+        radial-gradient(900px 500px at 15% 10%, var(--glow1), transparent 55%),
+        radial-gradient(900px 500px at 85% 15%, var(--glow2), transparent 55%),
+        linear-gradient(180deg, color-mix(in srgb, var(--card2) 55%, transparent), color-mix(in srgb, var(--card) 40%, transparent));
+      box-shadow: var(--shadow);
+    }
+    .hero-inner{
+      display:grid;
+      gap: 18px;
+      grid-template-columns: 1.1fr .9fr;
+      padding: 18px;
+    }
+    @media (max-width: 980px){
+      .hero-inner{ grid-template-columns: 1fr; }
+    }
+    .hero h1{
+      margin: 8px 0 0;
+      font-size: clamp(1.7rem, 3vw, 2.4rem);
+      letter-spacing: -.02em;
+      line-height: 1.12;
+    }
+    .hero p{ margin: 10px 0 0; color: var(--muted); line-height: 1.6; }
+
+    .actions{ display:flex; gap: 10px; flex-wrap:wrap; align-items:center; margin-top: 14px; }
+
+    .stats{ display:grid; gap: 10px; grid-template-columns: repeat(4, minmax(0,1fr)); margin-top: 14px; }
+    @media (max-width: 820px){ .stats{ grid-template-columns: repeat(2, minmax(0,1fr)); } }
+    .stat{
+      border-radius: 18px;
+      border:1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      background: color-mix(in srgb, var(--card2) 55%, transparent);
+      padding: 12px;
+    }
+    .stat b{ font-size: 1.1rem; }
+
+    .imgs{ display:grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+    .img{
+      position: relative;
+      overflow:hidden;
+      border-radius: 22px;
+      border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      background: color-mix(in srgb, var(--card2) 55%, transparent);
+      min-height: 160px;
+    }
+    .img img{ width:100%; height:100%; object-fit: cover; display:block; transform: scale(1.01); }
+    .img::after{
+      content:"";
+      position:absolute; inset:0;
+      background: linear-gradient(180deg, rgba(0,0,0,.0), rgba(0,0,0,.35));
+    }
+    .img.small{ min-height: 124px; }
+
+    .gallery{ display:grid; gap: 12px; grid-template-columns: repeat(4, minmax(0,1fr)); }
+    @media (max-width: 900px){ .gallery{ grid-template-columns: repeat(2, minmax(0,1fr)); } }
+    .gitem{ border-radius: 22px; overflow:hidden; border:1px solid color-mix(in srgb, var(--border) 70%, transparent); background: color-mix(in srgb, var(--card2) 55%, transparent); }
+    .gitem img{ width:100%; height: 170px; object-fit: cover; display:block; }
+
+    .master-card{ overflow:hidden; }
+    .mcover{ height: 110px; background: color-mix(in srgb, var(--card2) 55%, transparent); position:relative; }
+    .mcover img{ width:100%; height:100%; object-fit:cover; display:block; }
+    .mcover::after{ content:""; position:absolute; inset:0; background: linear-gradient(180deg, rgba(0,0,0,.12), rgba(0,0,0,.50)); }
+    .mhead{ display:flex; gap: 12px; align-items:center; padding: 14px 14px 0; margin-top: -22px; position:relative; }
+    .avatar{
+      width: 54px; height: 54px;
+      border-radius: 20px;
+      background: color-mix(in srgb, var(--card2) 60%, transparent);
+      border:1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      overflow:hidden;
+      box-shadow: var(--shadow);
+    }
+    .avatar img{ width:100%; height:100%; object-fit: cover; display:block; }
+    .mmeta{ padding: 10px 14px 14px; }
+
+    .pill{
+      display:inline-flex; align-items:center;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border:1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      background: color-mix(in srgb, var(--card2) 55%, transparent);
+      color: var(--muted);
+      font-size:.82rem;
+      margin-right: 8px;
+      margin-top: 6px;
+    }
+
+    footer{
+      color: var(--muted2);
+      text-align:center;
+      padding: 22px 16px 30px;
+      border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+      margin-top: 30px;
+    }
+
+    {% if high_contrast %}
+    :root{
+      --card: color-mix(in srgb, var(--card) 50%, #000 0%);
+      --card2: color-mix(in srgb, var(--card2) 70%, #000 0%);
+      --border: color-mix(in srgb, var(--border) 100%, #000 0%);
+      --muted: color-mix(in srgb, var(--muted) 100%, #000 0%);
+      --muted2: color-mix(in srgb, var(--muted2) 100%, #000 0%);
+    }
+    a:focus, button:focus, input:focus, textarea:focus, select:focus {
+      outline: 2px solid color-mix(in srgb, var(--text) 55%, transparent);
+      outline-offset: 2px;
+    }
+    {% endif %}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <a class="brand" href="{{ url_for('home') }}">
+        <span class="logo">✨</span>
+        <span>Reiki Marketplace</span>
+      </a>
+
+      <div class="navlinks">
+        <a href="{{ url_for('masters') }}">Masters</a>
+        {% if current_user.is_authenticated and current_user.role == 'client' %}
+          <a href="{{ url_for('client_sessions') }}">My Sessions</a>
+        {% endif %}
+        {% if current_user.is_authenticated and current_user.role == 'master' %}
+          <a href="{{ url_for('master_dashboard') }}">Master Dashboard</a>
+        {% endif %}
+        {% if current_user.is_authenticated and current_user.is_admin %}
+          <a href="{{ url_for('admin_dashboard') }}">Admin</a>
+        {% endif %}
+      </div>
+
+      <div class="spacer"></div>
+
+      <form method="get" action="" style="margin:0; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <select name="theme" onchange="this.form.submit()" style="width:auto; padding:8px 10px; border-radius:12px;">
+          {% for tid, t in themes.items() %}
+            <option value="{{ tid }}" {% if tid==theme_id %}selected{% endif %}>{{ t.name }}</option>
+          {% endfor %}
+        </select>
+
+        <select name="fs" onchange="this.form.submit()" style="width:auto; padding:8px 10px; border-radius:12px;">
+          <option value="sm" {% if font_scale=="sm" %}selected{% endif %}>Text: Small</option>
+          <option value="md" {% if font_scale=="md" %}selected{% endif %}>Text: Medium</option>
+          <option value="lg" {% if font_scale=="lg" %}selected{% endif %}>Text: Large</option>
+        </select>
+
+        <label class="muted2 small" style="display:flex; gap:8px; align-items:center; margin:0; white-space:nowrap;">
+          <input type="hidden" name="hc" value="0" />
+          <input type="checkbox" name="hc" value="1" {% if high_contrast %}checked{% endif %} onchange="this.form.submit()" />
+          High contrast
+        </label>
+      </form>
+
+      <div class="navlinks">
+        {% if current_user.is_authenticated %}
+          <span class="muted">Hi, {{ current_user.name }}</span>
+          <a href="{{ url_for('logout') }}">Logout</a>
+        {% else %}
+          <a href="{{ url_for('login') }}">Login</a>
+          <a href="{{ url_for('register') }}">Register</a>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main>
+    {% for msg in get_flashed_messages() %}
+      <div class="flash">{{ msg }}</div>
+    {% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer>
+    <div>Made with calm energy • Payments via Razorpay • Payouts via RazorpayX</div>
+  </footer>
+</body>
+</html>
+"""
+
+TEMPLATES["home.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="hero">
+    <div class="hero-inner">
+      <div>
+        <div class="kicker"><span class="kdot"></span> Book Reiki sessions across India</div>
+        <h1>Feel lighter, calmer, and more aligned — one session at a time.</h1>
+        <p>
+          Payments via <b>Razorpay</b>, automated payouts via <b>RazorpayX</b>.
+          Platform commission: <b>{{ (commission_pct*100)|round(2) }}%</b>.
+        </p>
+
+        <div class="actions">
+          <a href="{{ url_for('masters') }}"><button class="primary">Browse Masters</button></a>
+          {% if not current_user.is_authenticated %}
+            <a href="{{ url_for('register') }}"><button class="secondary">Create Account</button></a>
+          {% endif %}
+        </div>
+
+        <div class="stats">
+          <div class="stat"><div class="muted2 small">Guided Sessions</div><b>120+</b></div>
+          <div class="stat"><div class="muted2 small">Avg Rating</div><b>4.9/5</b></div>
+          <div class="stat"><div class="muted2 small">Daily Rituals</div><b>30+</b></div>
+          <div class="stat"><div class="muted2 small">Breathwork</div><b>25+</b></div>
+        </div>
+
+        <div class="hr"></div>
+        <div class="muted small">
+          Local dev note: webhooks from Razorpay dashboard won’t reach <code>127.0.0.1</code>.
+          This MVP verifies payment using Razorpay signature returned by Checkout.
+        </div>
+      </div>
+
+      <div class="imgs">
+        <div class="img"><img src="{{ gallery[0].url }}" alt="{{ gallery[0].alt }}" loading="lazy"></div>
+        <div style="display:grid; gap:12px;">
+          <div class="img small"><img src="{{ gallery[1].url }}" alt="{{ gallery[1].alt }}" loading="lazy"></div>
+          <div class="img small"><img src="{{ gallery[2].url }}" alt="{{ gallery[2].alt }}" loading="lazy"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div style="height:14px"></div>
+
+  <div class="card pad">
+    <h2 style="margin:0 0 6px 0;">Gallery</h2>
+    <div class="muted">Swap these with your own Reiki studio photos/screenshots.</div>
+    <div class="hr"></div>
+    <div class="gallery">
+      {% for g in gallery %}
+        <div class="gitem"><img src="{{ g.url }}" alt="{{ g.alt }}" loading="lazy"></div>
+      {% endfor %}
+    </div>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["auth_register.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="kicker"><span class="kdot"></span> Create account</div>
+    <h2 style="margin:10px 0 6px 0;">Join Reiki Marketplace</h2>
+    <p class="muted">Create a client or master account. Masters can add images + payout details later.</p>
+    <div class="hr"></div>
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}" />
+      <div class="row">
+        <div><label>Name</label><input name="name" required /></div>
+        <div><label>Email</label><input name="email" type="email" required /></div>
+      </div>
+      <div class="row">
+        <div><label>Password</label><input name="password" type="password" required minlength="6" /></div>
+        <div>
+          <label>Role</label>
+          <select name="role" required>
+            <option value="client">Client</option>
+            <option value="master">Reiki Master</option>
+          </select>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary">Create account</button>
+        <a href="{{ url_for('login') }}"><button class="secondary" type="button">I already have an account</button></a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["auth_login.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="kicker"><span class="kdot"></span> Login</div>
+    <h2 style="margin:10px 0 6px 0;">Welcome back</h2>
+    <div class="hr"></div>
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}" />
+      <div class="row">
+        <div><label>Email</label><input name="email" type="email" required /></div>
+        <div><label>Password</label><input name="password" type="password" required /></div>
+      </div>
+      <div class="actions">
+        <button class="primary">Login</button>
+        <a href="{{ url_for('register') }}"><button class="secondary" type="button">Create account</button></a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["masters.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="kicker"><span class="kdot"></span> Masters</div>
+    <h2 style="margin:10px 0 6px 0;">Find your Reiki guide</h2>
+    <div class="muted">Browse masters with photos, rates, and availability.</div>
+  </div>
+
+  <div style="height:14px"></div>
+
+  <div class="grid">
+    {% for m in masters %}
+      <div class="card master-card">
+        <div class="mcover"><img src="{{ m.ui_cover() }}" alt="Cover image for {{ m.user.name }}" loading="lazy"></div>
+        <div class="mhead">
+          <div class="avatar"><img src="{{ m.ui_avatar() }}" alt="Avatar for {{ m.user.name }}" loading="lazy"></div>
+          <div style="min-width:0">
+            <div style="font-weight:800; font-size:1.02rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ m.user.name }}</div>
+            <div class="muted2 small">Reiki Master • {{ m.timezone }}</div>
+          </div>
+        </div>
+        <div class="mmeta">
+          <div>
+            <span class="pill">₹{{ m.rate_per_session }} / session</span>
+            {% if m.payout_ready() %}
+              <span class="pill ok">Payout ready</span>
+            {% else %}
+              <span class="pill warn">Setup pending</span>
+            {% endif %}
+          </div>
+          <div class="hr"></div>
+          <div class="muted small">
+            {{ (m.bio[:170] ~ ("..." if m.bio|length > 170 else "")) or "A gentle guide for calm and clarity." }}
+          </div>
+          <div class="hr"></div>
+          <a href="{{ url_for('master_public', master_id=m.user_id) }}"><button class="secondary">View Profile</button></a>
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["master_public.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card master-card">
+    <div class="mcover" style="height: 180px;">
+      <img src="{{ master.ui_cover() }}" alt="Cover image for {{ master.user.name }}" loading="lazy">
+    </div>
+    <div class="mhead" style="padding-bottom: 10px;">
+      <div class="avatar" style="width:72px; height:72px; border-radius:24px;">
+        <img src="{{ master.ui_avatar() }}" alt="Avatar for {{ master.user.name }}" loading="lazy">
+      </div>
+      <div style="min-width:0">
+        <h2 style="margin:0; line-height:1.1;">{{ master.user.name }}</h2>
+        <div class="muted2">Reiki Master • {{ master.timezone }}</div>
+        <div style="margin-top:8px;">
+          <span class="pill">₹{{ master.rate_per_session }} / session</span>
+          {% if master.payout_ready() %}
+            <span class="pill ok">Payout ready</span>
+          {% else %}
+            <span class="pill warn">Payout setup needed</span>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    <div class="mmeta">
+      <div class="row">
+        <div class="card pad">
+          <div class="kicker"><span class="kdot"></span> About</div>
+          <p class="muted" style="margin:10px 0 0; line-height:1.65;">{{ master.bio or "No bio yet." }}</p>
+        </div>
+
+        <div class="card pad">
+          <div class="kicker"><span class="kdot"></span> Request a session</div>
+          {% if current_user.is_authenticated and current_user.role == "client" %}
+            <form method="post" action="{{ url_for('request_session', master_id=master.user_id) }}">
+              <input type="hidden" name="_csrf" value="{{ csrf }}" />
+              <label>Message / healing request</label>
+              <textarea name="message" required placeholder="What would you like support with today?"></textarea>
+              <div class="actions">
+                <button class="primary">Request Session</button>
+                <a href="{{ url_for('masters') }}"><button class="secondary" type="button">Back</button></a>
+              </div>
+            </form>
+          {% else %}
+            <div class="muted">Login as a client to request a session.</div>
+            <div class="actions" style="margin-top:10px">
+              <a href="{{ url_for('login') }}"><button class="primary">Login</button></a>
+              <a href="{{ url_for('register') }}"><button class="secondary">Register</button></a>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["client_sessions.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="kicker"><span class="kdot"></span> My Sessions</div>
+    <h2 style="margin:10px 0 6px 0;">Your healing journey</h2>
+    <p class="muted">Request → accept → pay via Razorpay → auto payout to master via RazorpayX.</p>
+  </div>
+
+  <div style="height:14px"></div>
+
+  <div class="grid">
+    {% for s in sessions %}
+      <div class="card pad">
+        <div class="row" style="align-items:center">
+          <div><b>{{ s.master.name }}</b></div>
+          <div style="text-align:right">
+            {% set cls = "badge warn" %}
+            {% if s.status == "completed" %}{% set cls = "badge ok" %}{% endif %}
+            {% if s.status == "cancelled" %}{% set cls = "badge danger" %}{% endif %}
+            <span class="{{ cls }}">{{ s.status }}</span>
+          </div>
+        </div>
+
+        <div class="muted2 small">Requested: {{ s.created_at.strftime("%Y-%m-%d %H:%M") }} UTC</div>
+        {% if s.scheduled_for %}
+          <div class="muted2 small">Scheduled: {{ s.scheduled_for.strftime("%Y-%m-%d %H:%M") }} UTC</div>
+        {% endif %}
+
+        <div class="hr"></div>
+        <div class="muted" style="line-height:1.6;">{{ s.message }}</div>
+
+        <div class="hr"></div>
+
+        {% if s.paid_at %}
+          {% set split = s.split() %}
+          <span class="badge ok">Paid</span>
+          {% if split %}
+            <div class="muted2 small" style="margin-top:8px;">
+              Rate: ₹{{ split.rate }} • Commission: ₹{{ split.commission }} • Master payout: ₹{{ split.payout }}
+            </div>
+          {% endif %}
+          {% if s.rzp_x_payout_id %}
+            <div class="muted2 small" style="margin-top:6px;">Payout: <code>{{ s.rzp_x_payout_id }}</code> ({{ s.payout_status or "created" }})</div>
+          {% endif %}
+        {% elif s.status in ["accepted", "completed"] %}
+          {% if s.master_profile and s.master_profile.payout_ready() %}
+            <form method="post" action="{{ url_for('pay_session', session_id=s.id) }}">
+              <input type="hidden" name="_csrf" value="{{ csrf }}" />
+              <button class="primary">Pay with Razorpay</button>
+            </form>
+          {% else %}
+            <span class="badge warn">Master not payout-ready</span>
+            <div class="muted2 small" style="margin-top:6px;">Master must complete payout details (UPI/Bank) first.</div>
+          {% endif %}
+        {% else %}
+          <div class="muted2 small">Payment available after master accepts.</div>
+        {% endif %}
+      </div>
+    {% endfor %}
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["master_dashboard.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="row">
+      <div>
+        <div class="kicker"><span class="kdot"></span> Master Dashboard</div>
+        <h2 style="margin:10px 0 6px 0;">Manage sessions & payouts</h2>
+        <p class="muted">Set payout details, manage requests, and get paid automatically.</p>
+      </div>
+      <div style="text-align:right">
+        <a href="{{ url_for('master_profile_edit') }}"><button class="primary">Edit Profile + Images + Payout</button></a>
+      </div>
+    </div>
+
+    <div class="hr"></div>
+
+    {% if profile.payout_ready() %}
+      <span class="badge ok">Payout Ready</span>
+      <div class="muted2 small" style="margin-top:6px;">Fund Account: <code>{{ profile.rzp_x_fund_account_id }}</code></div>
+    {% else %}
+      <span class="badge warn">Payout Not Ready</span>
+      <div class="muted2 small" style="margin-top:6px;">Add UPI/Bank details to receive automated payouts.</div>
+    {% endif %}
+  </div>
+
+  <div style="height:14px"></div>
+
+  <div class="card pad">
+    <h3 style="margin-top:0">Incoming / Active</h3>
+    <div class="grid">
+      {% for s in active %}
+        <div class="card pad">
+          <div class="row" style="align-items:center">
+            <div><b>{{ s.client.name }}</b></div>
+            <div style="text-align:right"><span class="badge warn">{{ s.status }}</span></div>
+          </div>
+
+          <div class="muted2 small">Created: {{ s.created_at.strftime("%Y-%m-%d %H:%M") }} UTC</div>
+          {% if s.scheduled_for %}
+            <div class="muted2 small">Scheduled: {{ s.scheduled_for.strftime("%Y-%m-%d %H:%M") }} UTC</div>
+          {% endif %}
+
+          <div class="hr"></div>
+          <div class="muted" style="line-height:1.6;">{{ s.message }}</div>
+
+          <div class="hr"></div>
+          <div class="actions">
+            {% if s.status == "pending" %}
+              <form method="post" action="{{ url_for('master_accept', session_id=s.id) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf }}" />
+                <label>Schedule (UTC)</label>
+                <input type="datetime-local" name="scheduled_for" required step="60" />
+                <button class="primary" style="margin-top:10px;">Accept + Schedule</button>
+              </form>
+            {% endif %}
+            {% if s.status == "accepted" %}
+              <form method="post" action="{{ url_for('master_complete', session_id=s.id) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf }}" />
+                <button class="primary">Mark Completed</button>
+              </form>
+            {% endif %}
+            {% if s.status in ["pending", "accepted"] %}
+              <form method="post" action="{{ url_for('master_cancel', session_id=s.id) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf }}" />
+                <button class="secondary">Cancel</button>
+              </form>
+            {% endif %}
+          </div>
+
+          <div class="hr"></div>
+          {% if s.paid_at %}
+            <span class="badge ok">Paid</span>
+          {% else %}
+            <span class="badge">Not paid yet</span>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["master_profile_edit.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <div class="kicker"><span class="kdot"></span> Master profile</div>
+    <h2 style="margin:10px 0 6px 0;">Edit Profile + Images + Payout</h2>
+
+    <div class="hr"></div>
+
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}" />
+
+      <div class="row">
+        <div>
+          <label>Rate per session (INR)</label>
+          <input name="rate" type="number" step="0.01" min="0" value="{{ profile.rate_per_session }}" required />
+        </div>
+        <div>
+          <label>Timezone</label>
+          <input name="timezone" value="{{ profile.timezone }}" required />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Avatar image URL (optional)</label>
+          <input name="avatar_url" value="{{ profile.avatar_url or '' }}" placeholder="https://..." />
+        </div>
+        <div>
+          <label>Cover image URL (optional)</label>
+          <input name="cover_url" value="{{ profile.cover_url or '' }}" placeholder="https://..." />
+        </div>
+      </div>
+
+      <label>Bio</label>
+      <textarea name="bio">{{ profile.bio }}</textarea>
+
+      <div class="hr"></div>
+
+      <h3 style="margin:0 0 10px 0">Payout Settings (RazorpayX)</h3>
+
+      <div class="row">
+        <div>
+          <label>Payout Method</label>
+          <select name="payout_method">
+            <option value="UPI" {% if profile.payout_method=="UPI" %}selected{% endif %}>UPI</option>
+            <option value="BANK" {% if profile.payout_method=="BANK" %}selected{% endif %}>Bank (IMPS/NEFT)</option>
+          </select>
+        </div>
+        <div>
+          <label>Phone (required)</label>
+          <input name="phone" value="{{ profile.phone }}" required />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>UPI VPA (for UPI)</label>
+          <input name="vpa" value="{{ profile.vpa or '' }}" placeholder="name@bank" />
+        </div>
+        <div class="muted2 small" style="align-self:end">
+          Fund Account will be created/updated automatically.
+        </div>
+      </div>
+
+      <div class="row">
+        <div><label>Account Holder Name (for Bank)</label><input name="bank_account_name" value="{{ profile.bank_account_name or '' }}" /></div>
+        <div><label>Account Number (for Bank)</label><input name="bank_account_number" value="{{ profile.bank_account_number or '' }}" /></div>
+      </div>
+      <div class="row">
+        <div><label>IFSC (for Bank)</label><input name="bank_ifsc" value="{{ profile.bank_ifsc or '' }}" /></div>
+        <div></div>
+      </div>
+
+      <div class="actions">
+        <button class="primary">Save</button>
+        <a href="{{ url_for('master_dashboard') }}"><button class="secondary" type="button">Back</button></a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
+"""
+
+TEMPLATES["pay_razorpay.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <h2>Pay with Razorpay</h2>
+    <p class="muted">Session #{{ s.id }} with <b>{{ s.master.name }}</b></p>
+    <div class="hr"></div>
+    <p class="muted">Amount: <b>₹{{ amount_inr }}</b></p>
+    <div class="actions">
+      <button class="primary" id="paybtn">Pay Now</button>
+      <a href="{{ url_for('client_sessions') }}"><button class="secondary" type="button">Cancel</button></a>
+    </div>
+    <div class="hr"></div>
+    <div class="muted2 small" id="status"></div>
+  </div>
+
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <script>
+    const options = {
+      key: {{ key_id | tojson }},
+      amount: {{ amount_paise }},
+      currency: "INR",
+      name: "Reiki Marketplace",
+      description: "Reiki Session",
+      order_id: {{ order_id | tojson }},
+      prefill: { name: {{ client_name | tojson }}, email: {{ client_email | tojson }} },
+      handler: async function (resp) {
+        document.getElementById("status").innerText = "Verifying payment...";
+        const form = new FormData();
+        form.append("_csrf", {{ csrf | tojson }});
+        form.append("session_id", {{ s.id }});
+        form.append("razorpay_payment_id", resp.razorpay_payment_id);
+        form.append("razorpay_order_id", resp.razorpay_order_id);
+        form.append("razorpay_signature", resp.razorpay_signature);
+
+        const r = await fetch({{ url_for('razorpay_verify') | tojson }}, { method: "POST", body: form });
+        if (r.redirected) { window.location.href = r.url; return; }
+        document.getElementById("status").innerText = await r.text();
+      }
+    };
+    const rzp = new Razorpay(options);
+    document.getElementById("paybtn").onclick = function(e){ e.preventDefault(); rzp.open(); };
+  </script>
+{% endblock %}
+"""
+
+TEMPLATES["admin_dashboard.html"] = r"""
+{% extends "base.html" %}
+{% block content %}
+  <div class="card pad">
+    <h2>Admin Dashboard</h2>
+    <p class="muted">Paid sessions only.</p>
+    <div class="hr"></div>
+    <div class="row">
+      <div class="card pad"><div class="muted2 small">Paid Sessions</div><div style="font-size:1.6rem"><b>{{ totals.paid_sessions }}</b></div></div>
+      <div class="card pad"><div class="muted2 small">Gross (INR)</div><div style="font-size:1.6rem"><b>₹{{ totals.gross }}</b></div></div>
+      <div class="card pad"><div class="muted2 small">Your Commission</div><div style="font-size:1.6rem"><b>₹{{ totals.commission }}</b></div></div>
+      <div class="card pad"><div class="muted2 small">Master Payouts</div><div style="font-size:1.6rem"><b>₹{{ totals.payout }}</b></div></div>
+    </div>
+  </div>
+{% endblock %}
+"""
+
+app.jinja_loader = DictLoader(TEMPLATES)
+
+
+# ---------------------------
+# Routes
+# ---------------------------
+
+def require_role(*roles: str) -> None:
+    if not current_user.is_authenticated:
+        abort(401)
+    if current_user.role not in roles and not current_user.is_admin:
+        abort(403)
+
+
+@app.route("/")
+def home():
+    return render_template("home.html", commission_pct=app.config["COMMISSION_PCT"])
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        name = (request.form.get("name") or "").strip()
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        role = request.form.get("role") or ""
+
+        if role not in ("client", "master"):
+            flash("Invalid role.")
+            return redirect(url_for("register"))
+        if not name or not email or len(password) < 6:
+            flash("Please provide name, valid email, and password (min 6 chars).")
+            return redirect(url_for("register"))
+        if User.query.filter_by(email=email).first():
+            flash("Email already registered. Please login.")
+            return redirect(url_for("login"))
+
+        is_first_user = User.query.count() == 0
+        u = User(name=name, email=email, role=role, is_admin=is_first_user)
+        u.set_password(password)
+        db.session.add(u)
+        db.session.flush()
+
+        if role == "master":
+            db.session.add(MasterProfile(user_id=u.id))
+
+        db.session.commit()
+        login_user(u)
+        flash("Account created.")
+        return redirect(url_for("master_profile_edit" if role == "master" else "masters"))
+
+    return render_template("auth_register.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        u = User.query.filter_by(email=email).first()
+        if not u or not u.check_password(password):
+            flash("Invalid email or password.")
+            return redirect(url_for("login"))
+        login_user(u)
+        flash("Logged in.")
+        return redirect(url_for("master_dashboard" if u.role == "master" else "masters"))
+    return render_template("auth_login.html")
+
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    flash("Logged out.")
+    return redirect(url_for("home"))
+
+
+@app.route("/masters")
+def masters():
+    all_masters = MasterProfile.query.join(User).filter(User.role == "master").order_by(User.created_at.desc()).all()
+    return render_template("masters.html", masters=all_masters)
+
+
+@app.route("/masters/<int:master_id>")
+def master_public(master_id: int):
+    master = MasterProfile.query.filter_by(user_id=master_id).first()
+    if not master:
+        abort(404)
+    return render_template("master_public.html", master=master)
+
+
+@app.post("/masters/<int:master_id>/request")
+@login_required
+def request_session(master_id: int):
+    require_role("client")
+    master_user = User.query.filter_by(id=master_id, role="master").first()
+    if not master_user or not master_user.master_profile:
+        abort(404)
+
+    msg = (request.form.get("message") or "").strip()
+    if len(msg) < 5:
+        flash("Please write a bit more detail.")
+        return redirect(url_for("master_public", master_id=master_id))
+
+    s = SessionRequest(client_id=current_user.id, master_id=master_user.id, message=msg, status="pending")
+    db.session.add(s)
+    db.session.commit()
+    flash("Session requested. The master will respond soon.")
+    return redirect(url_for("client_sessions"))
+
+
+@app.route("/me/sessions")
+@login_required
+def client_sessions():
+    require_role("client")
+    sessions_q = SessionRequest.query.filter_by(client_id=current_user.id).order_by(SessionRequest.created_at.desc()).all()
+    for s in sessions_q:
+        s.master_profile = db.session.get(User, s.master_id).master_profile  # type: ignore[attr-defined]
+    return render_template("client_sessions.html", sessions=sessions_q)
+
+
+def parse_utc_datetime(s: str) -> datetime:
+    raw = (s or "").strip()
+    if not raw:
+        raise ValueError("Missing schedule datetime.")
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    raise ValueError("Invalid datetime. Use the picker.")
+
+
+@app.route("/master/dashboard")
+@login_required
+def master_dashboard():
+    require_role("master")
+    profile = current_user.master_profile
+    if not profile:
+        abort(400)
+    active = (
+        SessionRequest.query.filter_by(master_id=current_user.id)
+        .filter(SessionRequest.status.in_(["pending", "accepted"]))
+        .order_by(SessionRequest.created_at.desc())
+        .all()
+    )
+    return render_template("master_dashboard.html", active=active, profile=profile)
+
+
+def ensure_contact_and_fund_account(profile: MasterProfile, user: User) -> None:
+    if not profile.rzp_x_contact_id:
+        payload = {
+            "name": user.name,
+            "email": user.email,
+            "contact": profile.phone,
+            "type": "vendor",
+            "reference_id": f"master_{user.id}",
+            "notes": {"role": "reiki_master"},
+        }
+        contact = rzp_x_request("POST", "/v1/contacts", payload=payload)
+        profile.rzp_x_contact_id = contact["id"]
+
+    if profile.payout_method == "UPI":
+        if not profile.vpa:
+            raise ValueError("Missing UPI VPA.")
+        if not profile.rzp_x_fund_account_id:
+            payload = {
+                "contact_id": profile.rzp_x_contact_id,
+                "account_type": "vpa",
+                "vpa": {"address": profile.vpa},
+            }
+            fa = rzp_x_request("POST", "/v1/fund_accounts", payload=payload)
+            profile.rzp_x_fund_account_id = fa["id"]
+    elif profile.payout_method == "BANK":
+        if not (profile.bank_account_name and profile.bank_account_number and profile.bank_ifsc):
+            raise ValueError("Missing bank details (name/number/IFSC).")
+        if not profile.rzp_x_fund_account_id:
+            payload = {
+                "contact_id": profile.rzp_x_contact_id,
+                "account_type": "bank_account",
+                "bank_account": {
+                    "name": profile.bank_account_name,
+                    "ifsc": profile.bank_ifsc,
+                    "account_number": profile.bank_account_number,
+                },
+            }
+            fa = rzp_x_request("POST", "/v1/fund_accounts", payload=payload)
+            profile.rzp_x_fund_account_id = fa["id"]
+    else:
+        raise ValueError("Invalid payout_method.")
+
+
+@app.route("/master/profile", methods=["GET", "POST"])
+@login_required
+def master_profile_edit():
+    require_role("master")
+    profile = current_user.master_profile
+    if not profile:
+        profile = MasterProfile(user_id=current_user.id)
+        db.session.add(profile)
+        db.session.commit()
+
+    if request.method == "POST":
+        bio = (request.form.get("bio") or "").strip()
+        timezone = (request.form.get("timezone") or "").strip() or "Asia/Kolkata"
+        rate_raw = (request.form.get("rate") or "0").strip()
+
+        avatar_url = (request.form.get("avatar_url") or "").strip() or None
+        cover_url = (request.form.get("cover_url") or "").strip() or None
+
+        payout_method = (request.form.get("payout_method") or "UPI").strip().upper()
+        phone = (request.form.get("phone") or "").strip()
+        vpa = (request.form.get("vpa") or "").strip() or None
+        bank_account_name = (request.form.get("bank_account_name") or "").strip() or None
+        bank_account_number = (request.form.get("bank_account_number") or "").strip() or None
+        bank_ifsc = (request.form.get("bank_ifsc") or "").strip().upper() or None
+
+        try:
+            rate_val = money(Decimal(rate_raw))
+            if rate_val < 0:
+                raise ValueError
+        except Exception:
+            flash("Invalid rate.")
+            return redirect(url_for("master_profile_edit"))
+
+        profile.bio = bio
+        profile.timezone = timezone
+        profile.rate_per_session = rate_val
+        profile.avatar_url = avatar_url
+        profile.cover_url = cover_url
+
+        profile.payout_method = payout_method
+        profile.phone = phone
+        profile.vpa = vpa
+        profile.bank_account_name = bank_account_name
+        profile.bank_account_number = bank_account_number
+        profile.bank_ifsc = bank_ifsc
+
+        profile.rzp_x_fund_account_id = None
+
+        try:
+            ensure_contact_and_fund_account(profile, current_user)
+        except Exception as e:
+            db.session.commit()
+            flash(f"Saved profile, but payout setup failed: {e}")
+            return redirect(url_for("master_profile_edit"))
+
+        db.session.commit()
+        flash("Profile + payout setup saved.")
+        return redirect(url_for("master_dashboard"))
+
+    return render_template("master_profile_edit.html", profile=profile)
+
+
+@app.post("/master/sessions/<int:session_id>/accept")
+@login_required
+def master_accept(session_id: int):
+    require_role("master")
+    s = SessionRequest.query.filter_by(id=session_id, master_id=current_user.id).first()
+    if not s:
+        abort(404)
+    if s.status != "pending":
+        flash("Session is not pending.")
+        return redirect(url_for("master_dashboard"))
+
+    try:
+        s.scheduled_for = parse_utc_datetime(request.form.get("scheduled_for") or "")
+    except ValueError as e:
+        flash(str(e))
+        return redirect(url_for("master_dashboard"))
+
+    s.status = "accepted"
+    db.session.commit()
+    flash("Session accepted and scheduled.")
+    return redirect(url_for("master_dashboard"))
+
+
+@app.post("/master/sessions/<int:session_id>/complete")
+@login_required
+def master_complete(session_id: int):
+    require_role("master")
+    s = SessionRequest.query.filter_by(id=session_id, master_id=current_user.id).first()
+    if not s:
+        abort(404)
+    if s.status != "accepted":
+        flash("Only accepted sessions can be completed.")
+        return redirect(url_for("master_dashboard"))
+
+    s.status = "completed"
+    s.completed_at = now_utc()
+    db.session.commit()
+    flash("Session marked completed.")
+    return redirect(url_for("master_dashboard"))
+
+
+@app.post("/master/sessions/<int:session_id>/cancel")
+@login_required
+def master_cancel(session_id: int):
+    require_role("master")
+    s = SessionRequest.query.filter_by(id=session_id, master_id=current_user.id).first()
+    if not s:
+        abort(404)
+    if s.status not in ("pending", "accepted"):
+        flash("Cannot cancel this session.")
+        return redirect(url_for("master_dashboard"))
+    s.status = "cancelled"
+    db.session.commit()
+    flash("Session cancelled.")
+    return redirect(url_for("master_dashboard"))
+
+
+# ---------------------------
+# Payment (Razorpay)
+# ---------------------------
+
+@app.post("/sessions/<int:session_id>/pay")
+@login_required
+def pay_session(session_id: int):
+    require_role("client")
+
+    s = SessionRequest.query.filter_by(id=session_id, client_id=current_user.id).first()
+    if not s:
+        abort(404)
+    if s.status not in ("accepted", "completed"):
+        flash("You can pay only after the master accepts.")
+        return redirect(url_for("client_sessions"))
+    if s.paid_at:
+        flash("Already paid.")
+        return redirect(url_for("client_sessions"))
+
+    master_user = db.session.get(User, s.master_id)
+    if not master_user or not master_user.master_profile:
+        abort(400, description="Master profile missing.")
+    mp = master_user.master_profile
+    if not mp.payout_ready():
+        flash("Master is not payout-ready yet.")
+        return redirect(url_for("client_sessions"))
+
+    rate = money(Decimal(str(mp.rate_per_session)))
+    pct = Decimal(str(app.config["COMMISSION_PCT"]))
+    commission = money(rate * pct)
+
+    s.rate_snapshot = rate
+    s.commission_pct_snapshot = pct
+    db.session.commit()
+
+    amount_paise = inr_to_paise(rate)
+
+    client = rzp_client()
+    order = client.order.create(
+        data={
+            "amount": amount_paise,
+            "currency": "INR",
+            "receipt": f"session_{s.id}",
+            "notes": {"session_id": str(s.id), "client_id": str(s.client_id), "master_id": str(s.master_id)},
+        }
+    )
+
+    s.rzp_order_id = order["id"]
+    db.session.commit()
+
+    return render_template(
+        "pay_razorpay.html",
+        s=s,
+        key_id=env("RZP_KEY_ID"),
+        order_id=order["id"],
+        amount_paise=amount_paise,
+        amount_inr=rate,
+        client_name=current_user.name,
+        client_email=current_user.email,
+        commission_inr=commission,
+    )
+
+
+@app.post("/payments/razorpay/verify")
+@login_required
+def razorpay_verify():
+    require_role("client")
+    client = rzp_client()
+
+    srid = int(request.form.get("session_id") or "0")
+    s = SessionRequest.query.filter_by(id=srid, client_id=current_user.id).first()
+    if not s:
+        abort(404)
+
+    if s.paid_at:
+        flash("Already paid.")
+        return redirect(url_for("client_sessions"))
+
+    rzp_payment_id = request.form.get("razorpay_payment_id") or ""
+    rzp_order_id = request.form.get("razorpay_order_id") or ""
+    rzp_signature = request.form.get("razorpay_signature") or ""
+
+    if not (rzp_payment_id and rzp_order_id and rzp_signature):
+        abort(400, description="Missing Razorpay fields.")
+    if s.rzp_order_id != rzp_order_id:
+        abort(400, description="Order mismatch.")
+
+    try:
+        client.utility.verify_payment_signature(
+            {
+                "razorpay_order_id": rzp_order_id,
+                "razorpay_payment_id": rzp_payment_id,
+                "razorpay_signature": rzp_signature,
+            }
+        )
+    except Exception:
+        abort(400, description="Payment signature verification failed.")
+
+    s.rzp_payment_id = rzp_payment_id
+    s.paid_at = now_utc()
+    db.session.commit()
+
+    try:
+        payout_id, payout_status = create_master_payout(s)
+        s.rzp_x_payout_id = payout_id
+        s.payout_status = payout_status
+        s.payout_created_at = now_utc()
+        db.session.commit()
+        flash(f"Payment verified. Auto payout created: {payout_id} ({payout_status})")
+    except Exception as e:
+        flash(f"Payment verified. Payout failed (retry manually): {e}")
+
+    return redirect(url_for("client_sessions"))
+
+
+def create_master_payout(s: SessionRequest) -> Tuple[str, str]:
+    master_user = db.session.get(User, s.master_id)
+    if not master_user or not master_user.master_profile:
+        raise RuntimeError("Master profile missing.")
+    mp = master_user.master_profile
+
+    split = s.split()
+    if not split:
+        raise RuntimeError("Missing rate/commission snapshots.")
+
+    payout_amount = split["payout"]
+    payout_paise = inr_to_paise(payout_amount)
+
+    if not mp.payout_ready():
+        raise RuntimeError("Master payout not ready.")
+
+    mode = "UPI" if mp.payout_method == "UPI" else "IMPS"
+    idempotency_key = f"session-{s.id}-payout"
+
+    payload = {
+        "account_number": "2323230023232323",
+        "fund_account_id": mp.rzp_x_fund_account_id,
+        "amount": payout_paise,
+        "currency": "INR",
+        "mode": mode,
+        "purpose": "payout",
+        "reference_id": f"reiki_session_{s.id}",
+        "narration": f"Reiki session payout #{s.id}",
+        "notes": {"session_id": str(s.id), "master_id": str(s.master_id)},
+        "queue_if_low_balance": True,
+    }
+
+    payout = rzp_x_request(
+        "POST",
+        "/v1/payouts",
+        payload=payload,
+        headers={"X-Payout-Idempotency": idempotency_key},
+    )
+    return payout["id"], payout.get("status", "created")
+
+
+# ---------------------------
+# Admin
+# ---------------------------
+
+@dataclass(frozen=True)
+class Totals:
+    paid_sessions: int
+    gross: Decimal
+    commission: Decimal
+    payout: Decimal
+
+
+@app.route("/admin")
+@login_required
+def admin_dashboard():
+    if not current_user.is_admin:
+        abort(403)
+
+    paid = SessionRequest.query.filter(SessionRequest.paid_at.isnot(None)).all()
+    gross = Decimal("0.00")
+    commission = Decimal("0.00")
+    payout = Decimal("0.00")
+
+    for s in paid:
+        split = s.split()
+        if not split:
+            continue
+        gross += split["rate"]
+        commission += split["commission"]
+        payout += split["payout"]
+
+    totals = Totals(
+        paid_sessions=len(paid),
+        gross=money(gross),
+        commission=money(commission),
+        payout=money(payout),
+    )
+    return render_template("admin_dashboard.html", totals=totals)
+
+
+# ---------------------------
+# Bootstrap
+# ---------------------------
+
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()
+        run_dev_migrations()
+    app.run(debug=True)
